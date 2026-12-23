@@ -1,297 +1,178 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>FullDive Overlay</title>
-    <style>
-      :root {
-        --bg: #11131a;
-        --border: rgba(255, 255, 255, 0.18);
-        --text: #f3f4f6;
-        --muted: #a1a1aa;
-        --idle: #6b7280;
-        --listening: #22c55e;
-        --thinking: #f59e0b;
-        --speaking: #38bdf8;
-        --danger: #ef4444;
-      }
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FullDive</title>
+<style>
+  :root { --bg:#11131a; --panel:#1b1f2a; --line:rgba(255,255,255,.14); --text:#f3f4f6; --muted:#9ca3af; --accent:#38bdf8; }
+  * { box-sizing:border-box; }
+  html, body { margin:0; width:100%; height:100%; overflow:hidden; background:transparent; color:var(--text);
+    font:13px/1.4 "Segoe UI", system-ui, sans-serif; }
+  .card { display:flex; flex-direction:column; gap:8px; height:100%; padding:10px 12px; background:var(--bg);
+    border:1px solid var(--line); border-radius:14px; }
+  header { display:flex; align-items:center; gap:6px; user-select:none; }
+  .dot { width:9px; height:9px; border-radius:50%; background:#6b7280; }
+  .dot.listening { background:#22c55e; box-shadow:0 0 10px #22c55e; }
+  .dot.working, .dot.loading { background:#f59e0b; box-shadow:0 0 10px #f59e0b; }
+  #state { flex:1; font-size:11px; font-weight:600; text-transform:uppercase; letter-spacing:.04em; }
+  button, input, textarea, select { font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:8px; }
+  button { padding:3px 9px; cursor:pointer; font-size:11px; }
+  button:hover { border-color:var(--accent); }
+  button.on { background:#0b6e99; }
+  input, textarea, select { padding:6px 8px; width:100%; }
+  .view { flex:1; min-height:0; display:none; flex-direction:column; gap:6px; overflow-y:auto; }
+  .view.open { display:flex; }
+  .muted { color:var(--muted); }
+  #reply { white-space:pre-wrap; user-select:text; }
+  #steps { margin:0; padding-left:18px; color:var(--muted); font-size:12px; }
+  #confirm { display:none; border:1px solid #f59e0b; border-radius:10px; padding:8px; }
+  .row { display:flex; gap:6px; align-items:center; }
+  .item { display:flex; gap:6px; align-items:center; background:var(--panel); border-radius:8px; padding:4px 8px; font-size:12px; }
+  .item span { flex:1; overflow-wrap:anywhere; }
+  .small .view, .small #tabs { display:none !important; }
+  .small #mini { display:block; }
+  #mini { display:none; flex:1; overflow:hidden; }
+</style>
+</head>
+<body>
+<div class="card" id="card">
+  <header data-tauri-drag-region>
+    <span id="dot" class="dot"></span>
+    <span id="state" data-tauri-drag-region>loading</span>
+    <span id="tabs" class="row">
+      <button data-view="chat">Chat</button>
+      <button data-view="memory">Memory</button>
+      <button data-view="settings">Settings</button>
+    </span>
+    <button id="size" title="Smaller / bigger">_</button>
+  </header>
 
-      * {
-        box-sizing: border-box;
-        user-select: none;
-      }
+  <div id="mini"></div>
 
-      html,
-      body {
-        margin: 0;
-        padding: 0;
-        width: 100%;
-        height: 100%;
-        background: transparent;
-        font-family: "Segoe UI", system-ui, sans-serif;
-        color: var(--text);
-        overflow: hidden;
-      }
+  <section id="chat" class="view open">
+    <div id="transcript" class="muted"></div>
+    <ul id="steps"></ul>
+    <div id="reply"></div>
+  </section>
 
-      .card {
-        display: flex;
-        flex-direction: column;
-        gap: 6px;
-        width: 100%;
-        height: 100%;
-        padding: 10px 12px;
-        border-radius: 12px;
-        background: var(--bg);
-        border: 1px solid var(--border);
-        backdrop-filter: blur(12px);
-      }
+  <section id="memory" class="view">
+    <input id="memSearch" placeholder="Search memories">
+    <div id="memList" class="view open"></div>
+  </section>
 
-      .header {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-      }
+  <section id="settings" class="view">
+    <label>Custom instructions
+      <textarea id="instructions" rows="5" placeholder="e.g. Use Brave as my browser. Reply briefly."></textarea></label>
+    <label>Mouse speed
+      <select id="speed"><option value="slow">Slow</option><option value="normal">Normal</option><option value="fast">Fast</option></select></label>
+    <label class="row"><input id="speak" type="checkbox" style="width:auto"> Speak replies</label>
+    <div class="row"><button id="save">Save</button><span id="saved" class="muted"></span></div>
+  </section>
 
-      .status {
-        display: flex;
-        align-items: center;
-        gap: 7px;
-        font-size: 12px;
-        font-weight: 600;
-        letter-spacing: 0.03em;
-        text-transform: uppercase;
-      }
+  <div id="confirm">
+    <div id="question"></div>
+    <div class="row" style="margin-top:6px"><button id="allow">Allow</button><button id="deny">Don't allow</button></div>
+  </div>
 
-      .dot {
-        width: 8px;
-        height: 8px;
-        border-radius: 50%;
-        background: var(--idle);
-        box-shadow: 0 0 8px var(--idle);
-        transition: background 120ms ease, box-shadow 120ms ease;
-      }
+  <form id="form" class="row">
+    <input id="input" autocomplete="off" placeholder="Ask, or tell me what to do">
+    <button id="mic" type="button" title="Hands-free listening">Mic</button>
+    <button id="stop" type="button">Stop</button>
+  </form>
+  <div class="row muted" style="font-size:10px">
+    <span id="hint" style="flex:1"></span><span id="backend"></span><button id="newChat">New chat</button>
+  </div>
+</div>
 
-      .dot.listening {
-        background: var(--listening);
-        box-shadow: 0 0 10px var(--listening);
-      }
-      .dot.thinking {
-        background: var(--thinking);
-        box-shadow: 0 0 10px var(--thinking);
-      }
-      .dot.speaking {
-        background: var(--speaking);
-        box-shadow: 0 0 10px var(--speaking);
-      }
-      .dot.muted {
-        background: var(--danger);
-        box-shadow: 0 0 8px var(--danger);
-      }
+<script>
+  const $ = (id) => document.getElementById(id);
+  const invoke = window.__TAURI__?.core?.invoke ?? (async () => null);
+  const listen = window.__TAURI__?.event?.listen;
 
-      .meta {
-        font-size: 11px;
-        color: var(--muted);
-        white-space: nowrap;
-      }
+  function render(v) {
+    if (!v) return;
+    const state = v.muted ? "muted" : v.state;
+    $("dot").className = "dot " + state;
+    $("state").textContent = state;
+    $("transcript").textContent = v.transcript ? "You: " + v.transcript : "";
+    $("reply").textContent = v.reply;
+    $("mini").textContent = v.confirm || v.reply;
+    $("steps").replaceChildren(...v.steps.map((s) => Object.assign(document.createElement("li"), { textContent: s })));
+    $("confirm").style.display = v.confirm ? "block" : "none";
+    $("question").textContent = v.confirm || "";
+    $("mic").className = v.hands_free ? "on" : "";
+    $("mic").disabled = !v.voice_ready;
+    $("hint").textContent = v.voice_ready
+      ? `Hold ${v.hotkey} to talk, tap to type. Esc twice stops.`
+      : "Voice unavailable. Esc twice stops.";
+    $("backend").textContent = v.cloud ? "CLOUD model" : "local model";
+    $("chat").scrollTop = $("chat").scrollHeight;
+  }
 
-      .line {
-        font-size: 12px;
-        line-height: 1.35;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        display: -webkit-box;
-        -webkit-box-orient: vertical;
-      }
+  async function loadMemories() {
+    const items = (await invoke("list_memories", { query: $("memSearch").value })) ?? [];
+    $("memList").replaceChildren(...items.map((m) => {
+      const row = document.createElement("div");
+      row.className = "item";
+      const text = Object.assign(document.createElement("span"), { textContent: `[${m.kind}] ${m.content}` });
+      const del = Object.assign(document.createElement("button"), { textContent: "Delete" });
+      del.onclick = async () => { await invoke("delete_memory", { id: m.id }); loadMemories(); };
+      row.append(text, del);
+      return row;
+    }));
+  }
 
-      .transcript {
-        color: var(--muted);
-        -webkit-line-clamp: 2;
-      }
+  async function show(name) {
+    for (const id of ["chat", "memory", "settings"]) $(id).classList.toggle("open", id === name);
+    if (name === "memory") loadMemories();
+    if (name === "settings") {
+      const s = await invoke("get_settings");
+      if (!s) return;
+      $("instructions").value = s.instructions;
+      $("speed").value = s.mouse_speed;
+      $("speak").checked = s.speak_replies;
+      $("saved").textContent = "";
+    }
+  }
 
-      .reply {
-        color: var(--text);
-        -webkit-line-clamp: 3;
-      }
+  function setSmall(small) {
+    $("card").classList.toggle("small", small);
+    invoke("set_expanded", { expanded: !small });
+  }
 
-      .hint {
-        margin-top: auto;
-        font-size: 10px;
-        color: var(--muted);
-        opacity: 0.85;
-      }
+  document.querySelectorAll("[data-view]").forEach((b) => (b.onclick = () => show(b.dataset.view)));
+  $("size").onclick = () => setSmall(!$("card").classList.contains("small"));
+  $("memSearch").oninput = loadMemories;
+  $("save").onclick = async () => {
+    await invoke("save_settings", { settings: {
+      instructions: $("instructions").value, mouse_speed: $("speed").value, speak_replies: $("speak").checked } });
+    $("saved").textContent = "Saved";
+  };
+  $("form").onsubmit = (e) => {
+    e.preventDefault();
+    const text = $("input").value;
+    $("input").value = "";
+    $("input").blur();
+    invoke("submit", { text });
+    show("chat");
+  };
+  // Only hold the agent back while there is unsent text in the focused box.
+  const composing = () => invoke("set_composing",
+    { composing: document.activeElement === $("input") && $("input").value !== "" });
+  $("input").oninput = composing;
+  $("input").onfocus = composing;
+  $("input").onblur = composing;
+  window.onblur = () => invoke("set_composing", { composing: false });
+  $("stop").onclick = () => invoke("stop");
+  $("mic").onclick = () => invoke("toggle_hands_free");
+  $("allow").onclick = () => invoke("confirm", { allow: true });
+  $("deny").onclick = () => invoke("confirm", { allow: false });
+  $("newChat").onclick = () => invoke("new_chat");
 
-      .tab-btn {
-        background: rgba(255, 255, 255, 0.08);
-        border: 1px solid var(--border);
-        color: var(--text);
-        border-radius: 6px;
-        font-size: 10px;
-        padding: 2px 7px;
-        cursor: pointer;
-      }
-
-      .tab-btn:hover {
-        background: rgba(255, 255, 255, 0.16);
-      }
-
-      .mem-panel {
-        display: none;
-        flex-direction: column;
-        gap: 6px;
-        flex: 1;
-        min-height: 0;
-      }
-
-      .mem-panel.open {
-        display: flex;
-      }
-
-      .mem-search {
-        width: 100%;
-        padding: 4px 6px;
-        border-radius: 6px;
-        border: 1px solid var(--border);
-        background: #1b1f2a;
-        color: var(--text);
-        font-size: 11px;
-      }
-
-      .mem-list {
-        flex: 1;
-        overflow-y: auto;
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-      }
-
-      .mem-item {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        gap: 6px;
-        font-size: 11px;
-        padding: 4px 6px;
-        border-radius: 6px;
-        background: rgba(255, 255, 255, 0.05);
-      }
-
-      .mem-text {
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-        flex: 1;
-      }
-
-      .mem-actions {
-        display: flex;
-        gap: 3px;
-      }
-    </style>
-  </head>
-  <body>
-    <div class="card" data-tauri-drag-region>
-      <div class="header" data-tauri-drag-region>
-        <div class="status" data-tauri-drag-region>
-          <span id="dot" class="dot"></span>
-          <span id="stateLabel">IDLE</span>
-        </div>
-        <div style="display:flex;align-items:center;gap:6px;">
-          <div id="meta" class="meta"></div>
-          <button id="memToggle" class="tab-btn" type="button">Memories</button>
-        </div>
-      </div>
-      <div id="voiceView" style="display:flex;flex-direction:column;gap:6px;flex:1;min-height:0;">
-        <div id="transcript" class="line transcript"></div>
-        <div id="reply" class="line reply">Ready when you are.</div>
-        <div id="hint" class="hint">Hold CTRL+SPACE to talk · Tray to mute/quit</div>
-      </div>
-      <div id="memPanel" class="mem-panel">
-        <input id="memSearch" class="mem-search" placeholder="Search memories..." />
-        <div id="memList" class="mem-list"></div>
-      </div>
-    </div>
-
-    <script>
-      const dot = document.getElementById("dot");
-      const stateLabel = document.getElementById("stateLabel");
-      const meta = document.getElementById("meta");
-      const transcript = document.getElementById("transcript");
-      const reply = document.getElementById("reply");
-      const hint = document.getElementById("hint");
-      const voiceView = document.getElementById("voiceView");
-      const memPanel = document.getElementById("memPanel");
-      const memToggle = document.getElementById("memToggle");
-      const memSearch = document.getElementById("memSearch");
-      const memList = document.getElementById("memList");
-      const invoke = window.__TAURI__?.core?.invoke;
-
-      function render(s) {
-        dot.className = "dot " + (s.muted ? "muted" : s.state);
-        stateLabel.textContent = s.muted ? "MUTED" : s.state.toUpperCase();
-        meta.textContent = s.latency_ms != null ? s.latency_ms + " ms" : "";
-        transcript.textContent = s.transcript ? "You: " + s.transcript : "";
-        reply.textContent = s.reply || (s.muted ? "Microphone muted." : "Ready when you are.");
-        hint.textContent = "Hold " + (s.hotkey || "CTRL+SPACE") + " to talk · Tray to mute/quit";
-      }
-
-      async function loadMemories() {
-        if (!invoke) return;
-        const q = memSearch.value.trim();
-        const items = q
-          ? await invoke("search_memories", { query: q })
-          : await invoke("list_memories");
-        memList.innerHTML = "";
-        if (!items.length) {
-          memList.innerHTML = '<div class="meta">No memories saved.</div>';
-          return;
-        }
-        for (const m of items) {
-          const row = document.createElement("div");
-          row.className = "mem-item";
-          const txt = document.createElement("span");
-          txt.className = "mem-text";
-          txt.title = "[" + m.kind + "] " + m.content;
-          txt.textContent = "[" + m.kind + "] " + m.content;
-          const actions = document.createElement("div");
-          actions.className = "mem-actions";
-          const editBtn = document.createElement("button");
-          editBtn.className = "tab-btn";
-          editBtn.textContent = "Edit";
-          editBtn.onclick = async () => {
-            const next = prompt("Edit memory:", m.content);
-            if (next !== null && next.trim()) {
-              await invoke("update_memory", { id: m.id, content: next.trim() });
-              loadMemories();
-            }
-          };
-          const delBtn = document.createElement("button");
-          delBtn.className = "tab-btn";
-          delBtn.textContent = "Del";
-          delBtn.onclick = async () => {
-            await invoke("delete_memory", { id: m.id });
-            loadMemories();
-          };
-          actions.append(editBtn, delBtn);
-          row.append(txt, actions);
-          memList.append(row);
-        }
-      }
-
-      memToggle.onclick = () => {
-        const opening = !memPanel.classList.contains("open");
-        memPanel.classList.toggle("open", opening);
-        voiceView.style.display = opening ? "none" : "flex";
-        memToggle.textContent = opening ? "Back" : "Memories";
-        if (opening) loadMemories();
-      };
-      memSearch.oninput = () => loadMemories();
-
-      const listen = window.__TAURI__?.event?.listen;
-      if (listen) {
-        listen("overlay-state", (event) => render(event.payload));
-      }
-    </script>
-  </body>
+  listen?.("view", (e) => render(e.payload));
+  listen?.("open-panel", () => { show("chat"); $("input").focus(); });
+  invoke("get_view").then(render);
+</script>
+</body>
 </html>

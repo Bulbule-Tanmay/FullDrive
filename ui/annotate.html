@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>FullDive pointer</title>
+<style>
+  html, body { margin:0; width:100%; height:100%; background:transparent; overflow:hidden; pointer-events:none;
+    font:600 14px "Segoe UI", system-ui, sans-serif; }
+  .ring { position:absolute; width:44px; height:44px; margin:-25px 0 0 -25px; border-radius:50%;
+    border:3px solid #38bdf8; box-shadow:0 0 14px #38bdf8, inset 0 0 8px #38bdf8; animation:pulse .8s ease-out infinite; }
+  .label { position:absolute; max-width:280px; padding:6px 10px; border-radius:8px; color:#fff; background:#0b6e99; }
+  @keyframes pulse { from { transform:scale(.6); opacity:1 } to { transform:scale(1.25); opacity:.35 } }
+</style>
+</head>
+<body>
+<script>
+  let timer;
+  window.__TAURI__?.event?.listen("annotate", ({ payload }) => {
+    clearTimeout(timer);
+    document.body.replaceChildren();
+    // Rust sends physical pixels; CSS uses scaled ones.
+    const x = payload.x / window.devicePixelRatio, y = payload.y / window.devicePixelRatio;
+    const ring = document.createElement("div");
+    ring.className = "ring";
+    ring.style.left = x + "px";
+    ring.style.top = y + "px";
+    document.body.append(ring);
+    if (payload.label) {
+      const label = document.createElement("div");
+      label.className = "label";
+      label.textContent = payload.label;
+      document.body.append(label);
+      label.style.left = Math.min(x + 30, innerWidth - label.offsetWidth - 8) + "px";
+      label.style.top = Math.min(y + 24, innerHeight - label.offsetHeight - 8) + "px";
+    }
+    timer = setTimeout(() => document.body.replaceChildren(), payload.ms);
+  });
+</script>
+</body>
+</html>

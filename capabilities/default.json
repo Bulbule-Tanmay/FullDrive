@@ -1,8 +1,11 @@
 {
   "$schema": "https://schema.tauri.app/config/2/capability.json",
   "identifier": "default",
-  "description": "Default permissions for the FullDive overlay window",
-  "windows": ["overlay"],
+  "description": "Permissions for the FullDive windows",
+  "windows": [
+    "overlay",
+    "annotate"
+  ],
   "permissions": [
     "core:default",
     "core:window:allow-start-dragging"

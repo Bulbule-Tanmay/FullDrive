@@ -1,8 +1,9 @@
-//! Local llama.cpp server management, SSE streaming client, and sentence splitting.
+//! Model access: a managed local llama.cpp server, or an OpenAI-compatible API.
 
 use anyhow::{bail, Context, Result};
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -60,214 +61,225 @@ impl ChatMessage {
 #[derive(Debug)]
 pub struct StreamStats {
     pub full_text: String,
-    pub first_token: Option<Duration>,
-    pub total: Duration,
     pub cancelled: bool,
 }
 
 pub struct ServerParams<'a> {
     pub executable: &'a str,
     pub model_path: &'a str,
-    pub mmproj_path: Option<&'a str>,
+    pub mmproj_path: &'a str,
     pub host: &'a str,
     pub port: u16,
     pub gpu_layers: u32,
     pub context_size: u32,
     pub enable_thinking: bool,
+    /// llama-server output goes here so startup failures can be diagnosed.
+    pub log_path: &'a str,
 }
 
-/// Manages a localhost-only `llama-server.exe` child process.
-pub struct LlamaServer {
-    child: Child,
+/// A chat endpoint: either a llama-server we launched, or an OpenAI-compatible API.
+pub struct LlmClient {
+    child: Option<Child>,
     base_url: String,
+    api_key: Option<String>,
+    /// `None` for the local server.
+    remote_model: Option<String>,
     client: Client,
 }
 
-impl LlamaServer {
-    pub fn start(params: ServerParams<'_>) -> Result<Self> {
-        if !Path::new(params.executable).exists() {
+fn http_client() -> Result<Client> {
+    Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(180))
+        .build()
+        .context("failed to build HTTP client")
+}
+
+impl LlmClient {
+    pub fn remote(base_url: &str, model: &str, api_key: Option<String>) -> Result<Self> {
+        Ok(Self {
+            child: None,
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key,
+            remote_model: Some(model.to_string()),
+            client: http_client()?,
+        })
+    }
+
+    pub fn start_local(params: ServerParams<'_>) -> Result<Self> {
+        for (what, path) in [
+            ("llama-server", params.executable),
+            ("model", params.model_path),
+            ("vision projector", params.mmproj_path),
+        ] {
+            if !Path::new(path).exists() {
+                bail!("{what} not found at {path} (run scripts/download.ps1)");
+            }
+        }
+        if std::net::TcpStream::connect((params.host, params.port)).is_ok() {
             bail!(
-                "llama-server executable not found at {} (run scripts/download.ps1)",
-                params.executable
+                "port {} is already in use (an old llama-server may still be running; end it in Task Manager)",
+                params.port
             );
         }
-        if !Path::new(params.model_path).exists() {
-            bail!(
-                "model file not found at {} (run scripts/download.ps1)",
-                params.model_path
-            );
-        }
+        let log = std::fs::File::create(params.log_path)
+            .with_context(|| format!("cannot write {}", params.log_path))?;
 
         let mut cmd = Command::new(params.executable);
-        cmd.args([
-            "-m",
-            params.model_path,
-            "--host",
-            params.host,
-            "--port",
-            &params.port.to_string(),
-            "-ngl",
-            &params.gpu_layers.to_string(),
-            "-c",
-            &params.context_size.to_string(),
-            "-np",
-            "1",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
+        cmd.args(["-m", params.model_path, "--mmproj", params.mmproj_path])
+            .args(["--host", params.host, "--port", &params.port.to_string()])
+            .args(["-ngl", &params.gpu_layers.to_string()])
+            .args(["-c", &params.context_size.to_string(), "-np", "1"])
+            .stdout(Stdio::null())
+            .stderr(log);
         if !params.enable_thinking {
             cmd.args(["--reasoning", "off"]);
         }
-        if let Some(mmproj) = params.mmproj_path {
-            if !Path::new(mmproj).exists() {
-                bail!("mmproj file not found at {mmproj} (run scripts/download.ps1)");
-            }
-            cmd.args(["--mmproj", mmproj]);
-        }
-
         let child = cmd
             .spawn()
             .with_context(|| format!("failed to start {}", params.executable))?;
 
-        let base_url = format!("http://{}:{}", params.host, params.port);
-        let client = Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(120))
-            .build()
-            .context("failed to build HTTP client")?;
-
         let mut server = Self {
-            child,
-            base_url,
-            client,
+            child: Some(child),
+            base_url: format!("http://{}:{}/v1", params.host, params.port),
+            api_key: None,
+            remote_model: None,
+            client: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(180))
+                .build()
+                .context("failed to build HTTP client")?,
         };
-        server.wait_ready(Duration::from_secs(90))?;
+        server.wait_ready(Duration::from_secs(120), params.log_path)?;
         Ok(server)
     }
 
-    fn wait_ready(&mut self, timeout: Duration) -> Result<()> {
-        let health_url = format!("{}/health", self.base_url);
+    pub fn is_remote(&self) -> bool {
+        self.remote_model.is_some()
+    }
+
+    fn wait_ready(&mut self, timeout: Duration, log_path: &str) -> Result<()> {
+        let health_url = format!("{}/health", self.base_url.trim_end_matches("/v1"));
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
-            if let Some(status) = self.child.try_wait().context("failed polling llama-server")? {
-                bail!("llama-server exited early with status {status}");
+            if let Some(child) = &mut self.child {
+                if let Some(status) = child.try_wait().context("failed polling llama-server")? {
+                    bail!("llama-server exited with {status}; see {log_path}");
+                }
             }
-            if let Ok(resp) = self.client.get(&health_url).timeout(Duration::from_secs(2)).send() {
-                if resp.status().is_success() {
-                    if let Ok(body) = resp.json::<HealthResponse>() {
-                        if body.status == "ok" {
-                            tracing::info!(url = %self.base_url, "llama-server ready");
-                            return Ok(());
-                        }
-                    }
+            if let Ok(resp) = self
+                .client
+                .get(&health_url)
+                .timeout(Duration::from_secs(2))
+                .send()
+            {
+                if resp.status().is_success()
+                    && resp
+                        .json::<HealthResponse>()
+                        .is_ok_and(|b| b.status == "ok")
+                {
+                    tracing::info!(url = %self.base_url, "llama-server ready");
+                    return Ok(());
                 }
             }
             std::thread::sleep(Duration::from_millis(200));
         }
-        bail!("timed out waiting for llama-server at {}", self.base_url);
+        bail!("timed out waiting for llama-server; see {log_path}");
     }
 
-    /// Streams chat completion deltas via SSE, invoking `on_delta` for each text chunk.
-    /// Returns early with `cancelled = true` if `cancel` is set.
-    pub fn stream_chat<F>(
+    fn request_body(
         &self,
         messages: &[ChatMessage],
         max_tokens: u32,
-        enable_thinking: bool,
-        cancel: &AtomicBool,
-        mut on_delta: F,
-    ) -> Result<StreamStats>
-    where
-        F: FnMut(&str),
-    {
-        let url = format!("{}/v1/chat/completions", self.base_url);
-        let req = ChatRequest {
-            messages,
-            stream: true,
-            temperature: 0.7,
-            top_p: 0.8,
-            max_tokens,
-            chat_template_kwargs: TemplateKwargs { enable_thinking },
-        };
+        schema: Option<&Value>,
+    ) -> Value {
+        let mut body = json!({ "messages": messages, "stream": true });
+        match &self.remote_model {
+            // Hosted APIs differ in which sampling options they accept, so send the minimum.
+            Some(model) => {
+                body["model"] = json!(model);
+                body["max_completion_tokens"] = json!(max_tokens.max(2000));
+                if schema.is_some() {
+                    body["response_format"] = json!({ "type": "json_object" });
+                }
+            }
+            None => {
+                body["max_tokens"] = json!(max_tokens);
+                body["temperature"] = json!(if schema.is_some() { 0.1 } else { 0.7 });
+                if let Some(schema) = schema {
+                    body["response_format"] =
+                        json!({ "type": "json_schema", "json_schema": { "schema": schema } });
+                }
+            }
+        }
+        body
+    }
 
-        let start = Instant::now();
-        let resp = self
+    /// Streams a completion, stopping early if `cancel` is set.
+    pub fn chat(
+        &self,
+        messages: &[ChatMessage],
+        max_tokens: u32,
+        schema: Option<&Value>,
+        cancel: &AtomicBool,
+    ) -> Result<StreamStats> {
+        let url = format!("{}/chat/completions", self.base_url);
+        let mut req = self
             .client
             .post(&url)
-            .json(&req)
-            .send()
-            .with_context(|| format!("failed to POST {url}"))?
-            .error_for_status()
-            .context("llama-server returned error status")?;
+            .json(&self.request_body(messages, max_tokens, schema));
+        if let Some(key) = &self.api_key {
+            req = req.bearer_auth(key);
+        }
+        let resp = req.send().with_context(|| format!("cannot reach {url}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let detail: String = resp.text().unwrap_or_default().chars().take(300).collect();
+            bail!("model server returned {status}: {detail}");
+        }
 
         let mut reader = BufReader::new(resp);
         let mut line = String::new();
         let mut full_text = String::new();
-        let mut first_token = None;
         let mut cancelled = false;
-
         loop {
             if cancel.load(Ordering::Relaxed) {
                 cancelled = true;
                 break;
             }
             line.clear();
-            let bytes = reader.read_line(&mut line).context("failed reading SSE line")?;
-            if bytes == 0 {
+            if reader
+                .read_line(&mut line)
+                .context("lost connection to the model")?
+                == 0
+            {
                 break;
             }
             match parse_sse_line(&line) {
-                SseEvent::Ignore => continue,
+                SseEvent::Ignore => {}
                 SseEvent::Done => break,
-                SseEvent::Delta(text) => {
-                    if text.is_empty() {
-                        continue;
-                    }
-                    if first_token.is_none() {
-                        first_token = Some(start.elapsed());
-                    }
-                    full_text.push_str(&text);
-                    on_delta(&text);
-                }
+                SseEvent::Delta(text) => full_text.push_str(&text),
             }
         }
-
         Ok(StreamStats {
             full_text,
-            first_token,
-            total: start.elapsed(),
             cancelled,
         })
     }
 }
 
-impl Drop for LlamaServer {
+impl Drop for LlmClient {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
 #[derive(Deserialize)]
 struct HealthResponse {
     status: String,
-}
-
-#[derive(Serialize)]
-struct ChatRequest<'a> {
-    messages: &'a [ChatMessage],
-    stream: bool,
-    temperature: f32,
-    top_p: f32,
-    max_tokens: u32,
-    chat_template_kwargs: TemplateKwargs,
-}
-
-#[derive(Serialize)]
-struct TemplateKwargs {
-    enable_thinking: bool,
 }
 
 #[derive(Deserialize)]
@@ -304,75 +316,16 @@ fn parse_sse_line(line: &str) -> SseEvent {
     let Ok(chunk) = serde_json::from_str::<StreamChunk>(payload) else {
         return SseEvent::Ignore;
     };
-    if let Some(content) = chunk.choices.into_iter().next().and_then(|c| c.delta.content) {
+    if let Some(content) = chunk
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|c| c.delta.content)
+    {
         SseEvent::Delta(content)
     } else {
         SseEvent::Ignore
     }
-}
-
-/// Buffers streamed LLM text and yields complete sentences as soon as they finish.
-#[derive(Default)]
-pub struct SentenceSplitter {
-    buf: String,
-}
-
-impl SentenceSplitter {
-    pub fn push(&mut self, chunk: &str) -> Vec<String> {
-        self.buf.push_str(chunk);
-        let mut out = Vec::new();
-        while let Some(split_at) = find_sentence_boundary(&self.buf) {
-            let sentence = self.buf[..split_at].trim().to_string();
-            self.buf.drain(..split_at);
-            if !sentence.is_empty() {
-                out.push(sentence);
-            }
-        }
-        out
-    }
-
-    pub fn flush(&mut self) -> Option<String> {
-        let rem = self.buf.trim().to_string();
-        self.buf.clear();
-        if rem.is_empty() {
-            None
-        } else {
-            Some(rem)
-        }
-    }
-}
-
-fn find_sentence_boundary(text: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'\n' {
-            return Some(i + 1);
-        }
-        if matches!(b, b'.' | b'!' | b'?') {
-            // Only split once whitespace follows so decimals (3.14) and streaming tokens stay intact.
-            let &next = bytes.get(i + 1)?;
-            if !next.is_ascii_whitespace() {
-                continue;
-            }
-            if b == b'.' && is_common_abbrev(&text[..=i]) {
-                continue;
-            }
-            return Some(i + 1);
-        }
-    }
-    None
-}
-
-fn is_common_abbrev(prefix: &str) -> bool {
-    let last_word = prefix
-        .split_whitespace()
-        .last()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(
-        last_word.as_str(),
-        "mr." | "mrs." | "ms." | "dr." | "st." | "e.g." | "i.e." | "vs."
-    )
 }
 
 #[cfg(test)]
@@ -394,13 +347,14 @@ mod tests {
     }
 
     #[test]
-    fn splits_sentences_without_breaking_decimals_or_abbrevs() {
-        let mut s = SentenceSplitter::default();
-        assert!(s.push("Dr. Smith said pi is 3.14").is_empty());
-        let first = s.push(". That is cool! Next");
-        assert_eq!(first, vec!["Dr. Smith said pi is 3.14.", "That is cool!"]);
-        assert_eq!(s.flush(), Some("Next".to_string()));
-        assert_eq!(s.flush(), None);
+    fn local_and_remote_requests_differ() {
+        let schema = json!({"type": "object"});
+        let msgs = [ChatMessage::text("user", "hi")];
+        let remote = LlmClient::remote("https://x/v1/", "m", None).unwrap();
+        let body = remote.request_body(&msgs, 100, Some(&schema));
+        assert_eq!(body["model"], "m");
+        assert!(body.get("temperature").is_none());
+        assert_eq!(body["response_format"]["type"], "json_object");
     }
 
     #[test]

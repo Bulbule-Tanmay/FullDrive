@@ -28,3 +28,10 @@
 - Added a **Memories** screen in the overlay (search, edit, delete via Tauri IPC commands).
 - `cargo build`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --workspace` (27/27 passed) succeeded cleanly.
 - Next: type `NEXT` for **Phase 7: Screen history**.
+
+## 0.2.0: Agent rebuild
+- One agent loop (screenshot + window controls + JSON-schema replies) replaces keyword routing.
+- Typed input, hands-free voice, mid-task redirect, takeover pause, on-screen pointer, in-panel approvals.
+- Optional OpenAI-compatible remote model (off by default).
+- Unit tests pass when cross-compiled with MinGW and run under Wine. Still to verify on real Windows:
+  MSVC build with Whisper, the overlay windows, UI Automation, microphone and speakers, real model quality.
