@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/audio",
+    "crates/llm",
+    "crates/vision",
+    "crates/control",
+    "crates/memory",
+    "crates/agent",
+    "crates/ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+base64 = "0.23"
+cpal = "0.18"
+image = { version = "0.25", default-features = false, features = ["png"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tauri = { version = "2.13", features = ["tray-icon", "image-png"] }
+tauri-build = "2.8"
+toml = "1.2"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uiautomation = "0.26"
+whisper-rs = "0.16"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+
+[package]
+name = "fulldive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+fulldive-agent = { path = "crates/agent" }
+fulldive-audio = { path = "crates/audio" }
+fulldive-control = { path = "crates/control" }
+fulldive-llm = { path = "crates/llm" }
+fulldive-memory = { path = "crates/memory" }
+fulldive-ui = { path = "crates/ui" }
+fulldive-vision = { path = "crates/vision" }
+serde.workspace = true
+tauri.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-appender.workspace = true
+tracing-subscriber.workspace = true
+windows-sys.workspace = true

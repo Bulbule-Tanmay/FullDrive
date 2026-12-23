@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FullDive Overlay</title>
+    <style>
+      :root {
+        --bg: #11131a;
+        --border: rgba(255, 255, 255, 0.18);
+        --text: #f3f4f6;
+        --muted: #a1a1aa;
+        --idle: #6b7280;
+        --listening: #22c55e;
+        --thinking: #f59e0b;
+        --speaking: #38bdf8;
+        --danger: #ef4444;
+      }
+
+      * {
+        box-sizing: border-box;
+        user-select: none;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: transparent;
+        font-family: "Segoe UI", system-ui, sans-serif;
+        color: var(--text);
+        overflow: hidden;
+      }
+
+      .card {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        width: 100%;
+        height: 100%;
+        padding: 10px 12px;
+        border-radius: 12px;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        backdrop-filter: blur(12px);
+      }
+
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .status {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.03em;
+        text-transform: uppercase;
+      }
+
+      .dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: var(--idle);
+        box-shadow: 0 0 8px var(--idle);
+        transition: background 120ms ease, box-shadow 120ms ease;
+      }
+
+      .dot.listening {
+        background: var(--listening);
+        box-shadow: 0 0 10px var(--listening);
+      }
+      .dot.thinking {
+        background: var(--thinking);
+        box-shadow: 0 0 10px var(--thinking);
+      }
+      .dot.speaking {
+        background: var(--speaking);
+        box-shadow: 0 0 10px var(--speaking);
+      }
+      .dot.muted {
+        background: var(--danger);
+        box-shadow: 0 0 8px var(--danger);
+      }
+
+      .meta {
+        font-size: 11px;
+        color: var(--muted);
+        white-space: nowrap;
+      }
+
+      .line {
+        font-size: 12px;
+        line-height: 1.35;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+      }
+
+      .transcript {
+        color: var(--muted);
+        -webkit-line-clamp: 2;
+      }
+
+      .reply {
+        color: var(--text);
+        -webkit-line-clamp: 3;
+      }
+
+      .hint {
+        margin-top: auto;
+        font-size: 10px;
+        color: var(--muted);
+        opacity: 0.85;
+      }
+
+      .tab-btn {
+        background: rgba(255, 255, 255, 0.08);
+        border: 1px solid var(--border);
+        color: var(--text);
+        border-radius: 6px;
+        font-size: 10px;
+        padding: 2px 7px;
+        cursor: pointer;
+      }
+
+      .tab-btn:hover {
+        background: rgba(255, 255, 255, 0.16);
+      }
+
+      .mem-panel {
+        display: none;
+        flex-direction: column;
+        gap: 6px;
+        flex: 1;
+        min-height: 0;
+      }
+
+      .mem-panel.open {
+        display: flex;
+      }
+
+      .mem-search {
+        width: 100%;
+        padding: 4px 6px;
+        border-radius: 6px;
+        border: 1px solid var(--border);
+        background: #1b1f2a;
+        color: var(--text);
+        font-size: 11px;
+      }
+
+      .mem-list {
+        flex: 1;
+        overflow-y: auto;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+      }
+
+      .mem-item {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 11px;
+        padding: 4px 6px;
+        border-radius: 6px;
+        background: rgba(255, 255, 255, 0.05);
+      }
+
+      .mem-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        flex: 1;
+      }
+
+      .mem-actions {
+        display: flex;
+        gap: 3px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="card" data-tauri-drag-region>
+      <div class="header" data-tauri-drag-region>
+        <div class="status" data-tauri-drag-region>
+          <span id="dot" class="dot"></span>
+          <span id="stateLabel">IDLE</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <div id="meta" class="meta"></div>
+          <button id="memToggle" class="tab-btn" type="button">Memories</button>
+        </div>
+      </div>
+      <div id="voiceView" style="display:flex;flex-direction:column;gap:6px;flex:1;min-height:0;">
+        <div id="transcript" class="line transcript"></div>
+        <div id="reply" class="line reply">Ready when you are.</div>
+        <div id="hint" class="hint">Hold CTRL+SPACE to talk · Tray to mute/quit</div>
+      </div>
+      <div id="memPanel" class="mem-panel">
+        <input id="memSearch" class="mem-search" placeholder="Search memories..." />
+        <div id="memList" class="mem-list"></div>
+      </div>
+    </div>
+
+    <script>
+      const dot = document.getElementById("dot");
+      const stateLabel = document.getElementById("stateLabel");
+      const meta = document.getElementById("meta");
+      const transcript = document.getElementById("transcript");
+      const reply = document.getElementById("reply");
+      const hint = document.getElementById("hint");
+      const voiceView = document.getElementById("voiceView");
+      const memPanel = document.getElementById("memPanel");
+      const memToggle = document.getElementById("memToggle");
+      const memSearch = document.getElementById("memSearch");
+      const memList = document.getElementById("memList");
+      const invoke = window.__TAURI__?.core?.invoke;
+
+      function render(s) {
+        dot.className = "dot " + (s.muted ? "muted" : s.state);
+        stateLabel.textContent = s.muted ? "MUTED" : s.state.toUpperCase();
+        meta.textContent = s.latency_ms != null ? s.latency_ms + " ms" : "";
+        transcript.textContent = s.transcript ? "You: " + s.transcript : "";
+        reply.textContent = s.reply || (s.muted ? "Microphone muted." : "Ready when you are.");
+        hint.textContent = "Hold " + (s.hotkey || "CTRL+SPACE") + " to talk · Tray to mute/quit";
+      }
+
+      async function loadMemories() {
+        if (!invoke) return;
+        const q = memSearch.value.trim();
+        const items = q
+          ? await invoke("search_memories", { query: q })
+          : await invoke("list_memories");
+        memList.innerHTML = "";
+        if (!items.length) {
+          memList.innerHTML = '<div class="meta">No memories saved.</div>';
+          return;
+        }
+        for (const m of items) {
+          const row = document.createElement("div");
+          row.className = "mem-item";
+          const txt = document.createElement("span");
+          txt.className = "mem-text";
+          txt.title = "[" + m.kind + "] " + m.content;
+          txt.textContent = "[" + m.kind + "] " + m.content;
+          const actions = document.createElement("div");
+          actions.className = "mem-actions";
+          const editBtn = document.createElement("button");
+          editBtn.className = "tab-btn";
+          editBtn.textContent = "Edit";
+          editBtn.onclick = async () => {
+            const next = prompt("Edit memory:", m.content);
+            if (next !== null && next.trim()) {
+              await invoke("update_memory", { id: m.id, content: next.trim() });
+              loadMemories();
+            }
+          };
+          const delBtn = document.createElement("button");
+          delBtn.className = "tab-btn";
+          delBtn.textContent = "Del";
+          delBtn.onclick = async () => {
+            await invoke("delete_memory", { id: m.id });
+            loadMemories();
+          };
+          actions.append(editBtn, delBtn);
+          row.append(txt, actions);
+          memList.append(row);
+        }
+      }
+
+      memToggle.onclick = () => {
+        const opening = !memPanel.classList.contains("open");
+        memPanel.classList.toggle("open", opening);
+        voiceView.style.display = opening ? "none" : "flex";
+        memToggle.textContent = opening ? "Back" : "Memories";
+        if (opening) loadMemories();
+      };
+      memSearch.oninput = () => loadMemories();
+
+      const listen = window.__TAURI__?.event?.listen;
+      if (listen) {
+        listen("overlay-state", (event) => render(event.payload));
+      }
+    </script>
+  </body>
+</html>
