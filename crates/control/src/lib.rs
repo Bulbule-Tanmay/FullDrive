@@ -6,6 +6,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -168,23 +169,124 @@ fn open_app(app: &str) -> Result<String> {
     if trimmed.is_empty() {
         bail!("open_app requires a non-empty app name");
     }
-    let exe = resolve_app_alias(trimmed);
-    Command::new(exe)
-        .spawn()
-        .with_context(|| format!("failed to launch {exe}"))?;
-    // Give the launched app a moment to create its window before a follow-up type/focus step.
-    thread::sleep(Duration::from_millis(600));
-    Ok(format!("Launched {exe}"))
+
+    let alias = resolve_app_alias(trimmed);
+    if alias.starts_with("ms-") || alias.starts_with("https://") {
+        Command::new("explorer.exe")
+            .arg(alias)
+            .spawn()
+            .with_context(|| format!("failed to open {alias}"))?;
+        thread::sleep(Duration::from_millis(600));
+        return Ok(format!("Opened {alias}"));
+    }
+
+    // 1. Direct PATH / built-in Windows executable launch.
+    if Command::new(alias).spawn().is_ok() {
+        thread::sleep(Duration::from_millis(600));
+        return Ok(format!("Launched {alias}"));
+    }
+
+    // 2. Search Start Menu shortcuts (.lnk) so Brave, Edge, VS Code, Spotify, Discord, etc. work.
+    let dirs = start_menu_dirs();
+    if let Some(lnk) = find_start_menu_shortcut(&dirs, alias)
+        .or_else(|| find_start_menu_shortcut(&dirs, trimmed))
+    {
+        Command::new("explorer.exe")
+            .arg(&lnk)
+            .spawn()
+            .with_context(|| format!("failed to launch shortcut {}", lnk.display()))?;
+        thread::sleep(Duration::from_millis(800));
+        return Ok(format!("Launched {}", lnk.display()));
+    }
+
+    // 3. Last-resort fallback for generic "browser" requests.
+    if trimmed.eq_ignore_ascii_case("browser") {
+        Command::new("explorer.exe")
+            .arg("https://")
+            .spawn()
+            .context("failed to open default browser")?;
+        thread::sleep(Duration::from_millis(800));
+        return Ok("Opened default browser".to_string());
+    }
+
+    bail!("could not find or launch app {trimmed:?} (checked PATH and Start Menu)")
 }
 
 fn resolve_app_alias(app: &str) -> &str {
-    match app.to_ascii_lowercase().as_str() {
+    match app.trim().to_ascii_lowercase().as_str() {
         "notepad" => "notepad.exe",
         "calculator" | "calc" => "calc.exe",
         "paint" => "mspaint.exe",
-        "explorer" | "file explorer" => "explorer.exe",
-        _ => app,
+        "explorer" | "file explorer" | "files" => "explorer.exe",
+        "settings" => "ms-settings:",
+        "browser" | "brave" | "brave browser" => "Brave",
+        "edge" | "microsoft edge" => "Microsoft Edge",
+        "chrome" | "google chrome" => "Google Chrome",
+        "vscode" | "vs code" | "code" => "Visual Studio Code",
+        _ => app.trim(),
     }
+}
+
+fn start_menu_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(pd) = std::env::var("ProgramData") {
+        dirs.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    if let Ok(ad) = std::env::var("APPDATA") {
+        dirs.push(PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu\Programs"));
+    }
+    dirs
+}
+
+/// Finds a `.lnk` shortcut by exact stem match first, then case-insensitive substring match.
+pub fn find_start_menu_shortcut(dirs: &[PathBuf], query: &str) -> Option<PathBuf> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return None;
+    }
+    let mut stack: Vec<PathBuf> = dirs.iter().filter(|d| d.is_dir()).cloned().collect();
+    let mut partial_match: Option<PathBuf> = None;
+
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let is_lnk = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("lnk"))
+                .unwrap_or(false);
+            if !is_lnk {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let stem_lower = stem.to_ascii_lowercase();
+            if stem_lower == needle {
+                return Some(path);
+            }
+            if partial_match.is_none() && stem_lower.contains(&needle) && is_safe_shortcut(&path) {
+                partial_match = Some(path);
+            }
+        }
+    }
+    partial_match
+}
+
+fn is_safe_shortcut(path: &Path) -> bool {
+    let name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !name.contains("uninstall")
 }
 
 struct EnumState {
@@ -531,5 +633,21 @@ mod tests {
             &opts
         )
         .is_err());
+    }
+
+    #[test]
+    fn finds_start_menu_shortcuts_and_skips_uninstallers() {
+        let root = std::env::temp_dir().join("fulldive_shortcut_test");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("Uninstall Brave.lnk"), b"").unwrap();
+        std::fs::write(root.join("Brave.lnk"), b"").unwrap();
+
+        let hit = find_start_menu_shortcut(std::slice::from_ref(&root), "brave").unwrap();
+        assert_eq!(hit.file_name().unwrap(), "Brave.lnk");
+        assert_eq!(resolve_app_alias("vscode"), "Visual Studio Code");
+        assert_eq!(resolve_app_alias("browser"), "Brave");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
