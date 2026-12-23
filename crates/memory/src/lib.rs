@@ -58,11 +58,11 @@ pub fn detect_memory_intent(transcript: &str) -> Option<MemoryIntent> {
 
     for prefix in ["forget about ", "forget that ", "forget "] {
         if lower.starts_with(prefix) {
-            let target = trimmed[prefix.len()..]
-                .trim()
-                .trim_end_matches('.')
-                .trim();
-            if target.is_empty() || target.eq_ignore_ascii_case("that") || target.eq_ignore_ascii_case("it") {
+            let target = trimmed[prefix.len()..].trim().trim_end_matches('.').trim();
+            if target.is_empty()
+                || target.eq_ignore_ascii_case("that")
+                || target.eq_ignore_ascii_case("it")
+            {
                 return Some(MemoryIntent::Forget(None));
             }
             return Some(MemoryIntent::Forget(Some(target.to_string())));
@@ -178,6 +178,17 @@ impl MemoryStore {
         Ok(rows)
     }
 
+    /// Facts and preferences the assistant should keep in mind, newest first.
+    pub fn facts(&self, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT content FROM memories WHERE kind IN ('fact', 'preference') ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt
+            .query_map(params![limit as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
     pub fn update(&self, id: i64, content: &str) -> Result<bool> {
         let changed = self.conn.execute(
             "UPDATE memories SET content = ?1 WHERE id = ?2",
@@ -194,9 +205,13 @@ impl MemoryStore {
     }
 
     pub fn delete_matching(&self, query: &str) -> Result<usize> {
+        // A one or two letter query would match almost everything.
+        if query.trim().chars().count() < 3 {
+            return Ok(0);
+        }
         let pattern = format!("%{}%", query.trim().to_ascii_lowercase());
         let changed = self.conn.execute(
-            "DELETE FROM memories WHERE LOWER(content) LIKE ?1",
+            "DELETE FROM memories WHERE kind IN ('fact', 'preference') AND LOWER(content) LIKE ?1",
             params![pattern],
         )?;
         Ok(changed)
@@ -274,7 +289,9 @@ mod tests {
         let store = MemoryStore::in_memory().unwrap();
         let now = 1_700_000_000i64;
         let day = 86_400i64;
-        store.add_at("task", "Yesterday task", now - day - 3600).unwrap();
+        store
+            .add_at("task", "Yesterday task", now - day - 3600)
+            .unwrap();
         store.add_at("task", "Today task", now - 600).unwrap();
 
         let yesterday = store.between(now - 2 * day, now - day, 10).unwrap();

@@ -1,487 +1,195 @@
-//! Validated mouse, keyboard, and window control tools (Phase 4).
-//!
-//! All model-emitted actions must parse cleanly into strict JSON `ToolCall` values.
-//! Risky actions require explicit confirmation, password fields are never typed into,
-//! and the global stop flag cancels actions mid-execution.
+//! Windows mouse, keyboard, window and app control, plus reading the controls on screen.
 
 use anyhow::{bail, Context, Result};
-use serde::{Deserialize, Serialize};
+use fulldive_agent::{Action, Button, Element, Rect};
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
-use uiautomation::types::TreeScope;
-use uiautomation::UIAutomation;
-use windows_sys::Win32::Foundation::{HWND, LPARAM};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_WHEEL, MOUSEINPUT, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7,
-    VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
-    VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
-};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetSystemMetrics, GetWindowTextW, IsWindowVisible, SetForegroundWindow,
-    ShowWindow, SM_CXSCREEN, SM_CYSCREEN, SW_RESTORE,
-};
+use std::time::{Duration, Instant};
+use uiautomation::types::{ControlType, Handle};
+use uiautomation::{UIAutomation, UIElement};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ToolCall {
-    OpenApp {
-        app: String,
-    },
-    FocusWindow {
-        title: String,
-    },
-    ClickElement {
-        name: String,
-        #[serde(default)]
-        fallback_x: Option<i32>,
-        #[serde(default)]
-        fallback_y: Option<i32>,
-    },
-    TypeText {
-        text: String,
-    },
-    PressKeys {
-        keys: Vec<String>,
-    },
-    Scroll {
-        delta: i32,
-    },
-}
+const MAX_ELEMENTS: usize = 60;
+const MAX_VISITED: usize = 1500;
+const SCAN_BUDGET: Duration = Duration::from_millis(2500);
 
-pub struct ExecOptions<'a> {
-    pub dry_run: bool,
-    pub cancel: &'a AtomicBool,
-    pub confirm: &'a dyn Fn(&ToolCall, &str) -> bool,
-    pub log: &'a dyn Fn(&str, &str),
-}
+// ---------------------------------------------------------------- windows
 
-/// Strictly parses a single JSON tool call or a JSON array of tool calls.
-/// Rejects prose, markdown fences, unknown tools, and unknown fields.
-pub fn parse_tool_plan(raw: &str) -> Result<Vec<ToolCall>> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        bail!("empty tool output");
-    }
-    if trimmed.starts_with('[') {
-        let calls: Vec<ToolCall> =
-            serde_json::from_str(trimmed).context("invalid JSON tool call array")?;
-        if calls.is_empty() {
-            bail!("empty tool call array");
-        }
-        Ok(calls)
-    } else if trimmed.starts_with('{') {
-        let call: ToolCall = serde_json::from_str(trimmed).context("invalid JSON tool call")?;
-        Ok(vec![call])
-    } else {
-        bail!("rejected non-JSON model output (must start with '{{' or '[')");
-    }
-}
-
-/// Returns a short reason if the action should require explicit user confirmation.
-pub fn risky_reason(call: &ToolCall) -> Option<&'static str> {
-    match call {
-        ToolCall::OpenApp { app } => {
-            let a = app.trim().to_ascii_lowercase();
-            if matches!(
-                a.as_str(),
-                "cmd" | "cmd.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"
-                    | "wt" | "wt.exe" | "regedit" | "regedit.exe" | "taskmgr" | "taskmgr.exe"
-                    | "control" | "msconfig"
-            ) {
-                Some("opens a shell or system administration tool")
-            } else {
-                None
-            }
-        }
-        ToolCall::PressKeys { keys } => {
-            let lower: Vec<String> = keys.iter().map(|k| k.trim().to_ascii_lowercase()).collect();
-            if lower.iter().any(|k| k == "delete" || k == "del") {
-                Some("sends Delete key")
-            } else if lower.iter().any(|k| k == "alt") && lower.iter().any(|k| k == "f4") {
-                Some("closes the active window (Alt+F4)")
-            } else if lower.iter().any(|k| k == "win") && lower.iter().any(|k| k == "r") {
-                Some("opens the Run dialog (Win+R)")
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Lightweight intent check so normal questions stay on the fast chat path.
-pub fn looks_like_control_request(transcript: &str) -> bool {
-    let q = transcript.to_ascii_lowercase();
-    let prefixes = [
-        "open ", "launch ", "start ", "focus ", "switch to ", "click ", "type ", "write ",
-        "press ", "hit ", "scroll ",
-    ];
-    prefixes.iter().any(|p| q.starts_with(p))
-        || q.contains("open notepad")
-        || q.contains("and type ")
-}
-
-/// Executes a validated tool call, honoring cancel, confirmation, dry-run, and logging.
-pub fn execute_tool_call(call: &ToolCall, opts: &ExecOptions<'_>) -> Result<String> {
-    if opts.cancel.load(Ordering::Relaxed) {
-        (opts.log)("control_cancelled", "halted before execution");
-        bail!("cancelled by stop hotkey");
-    }
-
-    let summary = serde_json::to_string(call).unwrap_or_else(|_| format!("{call:?}"));
-    if let Some(reason) = risky_reason(call) {
-        if !(opts.confirm)(call, reason) {
-            (opts.log)("control_denied", &format!("{reason}: {summary}"));
-            return Ok(format!("Skipped risky action ({reason})."));
-        }
-        (opts.log)("control_confirmed", &format!("{reason}: {summary}"));
-    }
-
-    if opts.dry_run {
-        (opts.log)("control_dry_run", &summary);
-        return Ok(format!("[dry-run] {summary}"));
-    }
-
-    let outcome = match call {
-        ToolCall::OpenApp { app } => open_app(app)?,
-        ToolCall::FocusWindow { title } => focus_window(title)?,
-        ToolCall::ClickElement {
-            name,
-            fallback_x,
-            fallback_y,
-        } => click_element(name, *fallback_x, *fallback_y)?,
-        ToolCall::TypeText { text } => type_text(text, opts.cancel)?,
-        ToolCall::PressKeys { keys } => press_keys(keys)?,
-        ToolCall::Scroll { delta } => scroll_wheel(*delta)?,
-    };
-    (opts.log)("control_exec", &format!("{summary} -> {outcome}"));
-    Ok(outcome)
-}
-
-fn open_app(app: &str) -> Result<String> {
-    let trimmed = app.trim();
-    if trimmed.is_empty() {
-        bail!("open_app requires a non-empty app name");
-    }
-
-    let alias = resolve_app_alias(trimmed);
-    if alias.starts_with("ms-") || alias.starts_with("https://") {
-        Command::new("explorer.exe")
-            .arg(alias)
-            .spawn()
-            .with_context(|| format!("failed to open {alias}"))?;
-        thread::sleep(Duration::from_millis(600));
-        return Ok(format!("Opened {alias}"));
-    }
-
-    // 1. Direct PATH / built-in Windows executable launch.
-    if Command::new(alias).spawn().is_ok() {
-        thread::sleep(Duration::from_millis(600));
-        return Ok(format!("Launched {alias}"));
-    }
-
-    // 2. Search Start Menu shortcuts (.lnk) so Brave, Edge, VS Code, Spotify, Discord, etc. work.
-    let dirs = start_menu_dirs();
-    if let Some(lnk) = find_start_menu_shortcut(&dirs, alias)
-        .or_else(|| find_start_menu_shortcut(&dirs, trimmed))
-    {
-        Command::new("explorer.exe")
-            .arg(&lnk)
-            .spawn()
-            .with_context(|| format!("failed to launch shortcut {}", lnk.display()))?;
-        thread::sleep(Duration::from_millis(800));
-        return Ok(format!("Launched {}", lnk.display()));
-    }
-
-    // 3. Last-resort fallback for generic "browser" requests.
-    if trimmed.eq_ignore_ascii_case("browser") {
-        Command::new("explorer.exe")
-            .arg("https://")
-            .spawn()
-            .context("failed to open default browser")?;
-        thread::sleep(Duration::from_millis(800));
-        return Ok("Opened default browser".to_string());
-    }
-
-    bail!("could not find or launch app {trimmed:?} (checked PATH and Start Menu)")
-}
-
-fn resolve_app_alias(app: &str) -> &str {
-    match app.trim().to_ascii_lowercase().as_str() {
-        "notepad" => "notepad.exe",
-        "calculator" | "calc" => "calc.exe",
-        "paint" => "mspaint.exe",
-        "explorer" | "file explorer" | "files" => "explorer.exe",
-        "settings" => "ms-settings:",
-        "browser" | "brave" | "brave browser" => "Brave",
-        "edge" | "microsoft edge" => "Microsoft Edge",
-        "chrome" | "google chrome" => "Google Chrome",
-        "vscode" | "vs code" | "code" => "Visual Studio Code",
-        _ => app.trim(),
-    }
-}
-
-fn start_menu_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Ok(pd) = std::env::var("ProgramData") {
-        dirs.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
-    if let Ok(ad) = std::env::var("APPDATA") {
-        dirs.push(PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu\Programs"));
-    }
-    dirs
-}
-
-/// Finds a `.lnk` shortcut by exact stem match first, then case-insensitive substring match.
-pub fn find_start_menu_shortcut(dirs: &[PathBuf], query: &str) -> Option<PathBuf> {
-    let needle = query.trim().to_ascii_lowercase();
-    if needle.is_empty() {
-        return None;
-    }
-    let mut stack: Vec<PathBuf> = dirs.iter().filter(|d| d.is_dir()).cloned().collect();
-    let mut partial_match: Option<PathBuf> = None;
-
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            let is_lnk = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| e.eq_ignore_ascii_case("lnk"))
-                .unwrap_or(false);
-            if !is_lnk {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let stem_lower = stem.to_ascii_lowercase();
-            if stem_lower == needle {
-                return Some(path);
-            }
-            if partial_match.is_none() && stem_lower.contains(&needle) && is_safe_shortcut(&path) {
-                partial_match = Some(path);
-            }
-        }
-    }
-    partial_match
-}
-
-fn is_safe_shortcut(path: &Path) -> bool {
-    let name = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    !name.contains("uninstall")
-}
-
-struct EnumState {
-    needle: String,
-    found: HWND,
-}
-
-unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
-    let state = &mut *(lparam as *mut EnumState);
-    if IsWindowVisible(hwnd) == 0 {
-        return 1;
-    }
+pub fn window_title(hwnd: isize) -> String {
     let mut buf = [0u16; 256];
-    let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-    if len <= 0 {
-        return 1;
+    // SAFETY: buffer length is passed alongside the pointer.
+    let len = unsafe { GetWindowTextW(hwnd as HWND, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..len.max(0) as usize])
+}
+
+fn is_own_window(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    // SAFETY: pid is a valid out pointer.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        pid == GetCurrentProcessId()
     }
-    let title = String::from_utf16_lossy(&buf[..len as usize]);
-    if title.to_ascii_lowercase().contains(&state.needle) {
-        state.found = hwnd;
-        return 0; // stop enumeration
+}
+
+/// The foreground window, unless it belongs to FullDive itself.
+pub fn external_foreground_window() -> Option<isize> {
+    // SAFETY: no preconditions.
+    let hwnd = unsafe { GetForegroundWindow() };
+    (!hwnd.is_null() && !is_own_window(hwnd)).then_some(hwnd as isize)
+}
+
+pub fn own_window_is_foreground() -> bool {
+    // SAFETY: no preconditions.
+    let hwnd = unsafe { GetForegroundWindow() };
+    !hwnd.is_null() && is_own_window(hwnd)
+}
+
+pub fn activate_window(hwnd: isize) {
+    let hwnd = hwnd as HWND;
+    // SAFETY: invalid handles are rejected by the OS calls themselves.
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd);
+    }
+    thread::sleep(Duration::from_millis(120));
+}
+
+struct Search {
+    needle: String,
+    found: isize,
+}
+
+unsafe extern "system" fn find_window_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
+    let state = &mut *(lparam as *mut Search);
+    if IsWindowVisible(hwnd) != 0
+        && !is_own_window(hwnd)
+        && window_title(hwnd as isize)
+            .to_lowercase()
+            .contains(&state.needle)
+    {
+        state.found = hwnd as isize;
+        return 0;
     }
     1
 }
 
 fn focus_window(title: &str) -> Result<String> {
-    let needle = title.trim().to_ascii_lowercase();
-    if needle.is_empty() {
-        bail!("focus_window requires a non-empty title");
-    }
-    let mut state = EnumState {
-        needle,
-        found: std::ptr::null_mut(),
+    let mut state = Search {
+        needle: title.trim().to_lowercase(),
+        found: 0,
     };
-    // SAFETY: state outlives EnumWindows call.
-    unsafe {
-        EnumWindows(
-            Some(enum_windows_cb),
-            (&mut state as *mut EnumState) as LPARAM,
-        );
-        if state.found.is_null() {
-            bail!("no visible window matched {title:?}");
+    if state.needle.is_empty() {
+        bail!("window title is empty");
+    }
+    // SAFETY: `state` outlives the synchronous enumeration.
+    unsafe { EnumWindows(Some(find_window_cb), &mut state as *mut Search as LPARAM) };
+    if state.found == 0 {
+        bail!("no open window matches {title:?}");
+    }
+    activate_window(state.found);
+    Ok(format!("switched to {}", window_title(state.found)))
+}
+
+// ---------------------------------------------------------------- reading the screen
+
+fn kind_name(kind: ControlType) -> Option<&'static str> {
+    Some(match kind {
+        ControlType::Button | ControlType::SplitButton => "button",
+        ControlType::Edit => "textbox",
+        ControlType::Document => "document",
+        ControlType::Hyperlink => "link",
+        ControlType::CheckBox => "checkbox",
+        ControlType::RadioButton => "radio",
+        ControlType::ComboBox => "dropdown",
+        ControlType::ListItem => "item",
+        ControlType::MenuItem => "menu",
+        ControlType::TabItem => "tab",
+        ControlType::TreeItem => "node",
+        ControlType::Text => "text",
+        _ => return None,
+    })
+}
+
+fn element_info(el: &UIElement, screen: Rect) -> Option<Element> {
+    if el.is_offscreen().unwrap_or(true) {
+        return None;
+    }
+    let kind = kind_name(el.get_control_type().ok()?)?;
+    let r = el.get_bounding_rectangle().ok()?;
+    let rect = Rect {
+        left: r.get_left(),
+        top: r.get_top(),
+        right: r.get_right(),
+        bottom: r.get_bottom(),
+    };
+    let (cx, cy) = rect.center();
+    if rect.right - rect.left < 2 || rect.bottom - rect.top < 2 || !screen.contains(cx, cy) {
+        return None;
+    }
+    let is_password = el.is_password().unwrap_or(false);
+    let name = if is_password {
+        "password field".into()
+    } else {
+        el.get_name().unwrap_or_default()
+    };
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() && !matches!(kind, "textbox" | "document" | "dropdown") {
+        return None;
+    }
+    Some(Element {
+        id: 0,
+        kind: kind.into(),
+        name,
+        rect,
+        is_password,
+    })
+}
+
+/// Lists the visible controls of one window, breadth first, within a time budget.
+pub fn scan_window(hwnd: isize, screen: Rect) -> Result<Vec<Element>> {
+    let automation = UIAutomation::new().context("UI Automation is unavailable")?;
+    let root = automation
+        .element_from_handle(Handle::from(hwnd))
+        .context("cannot read this window")?;
+    let walker = automation.get_control_view_walker()?;
+    let started = Instant::now();
+    let mut queue = VecDeque::from([root]);
+    let mut out: Vec<Element> = Vec::new();
+    let mut visited = 0;
+
+    while let Some(el) = queue.pop_front() {
+        visited += 1;
+        if let Some(mut info) = element_info(&el, screen) {
+            info.id = out.len() as u32 + 1;
+            out.push(info);
         }
-        ShowWindow(state.found, SW_RESTORE);
-        SetForegroundWindow(state.found);
-    }
-    thread::sleep(Duration::from_millis(120));
-    Ok(format!("Focused window matching {title:?}"))
-}
-
-fn click_element(name: &str, fallback_x: Option<i32>, fallback_y: Option<i32>) -> Result<String> {
-    if let Ok(automation) = UIAutomation::new() {
-        if let Ok(root) = automation
-            .get_focused_element()
-            .or_else(|_| automation.get_root_element())
-        {
-            let target = name.trim();
-            if let Ok(matcher) = automation
-                .create_matcher()
-                .from(root)
-                .contains_name(target)
-                .depth(8)
-                .timeout(1500)
-                .find_first()
-            {
-                if let Ok(rect) = matcher.get_bounding_rectangle() {
-                    let cx = (rect.get_left() + rect.get_right()) / 2;
-                    let cy = (rect.get_top() + rect.get_bottom()) / 2;
-                    click_screen_point(cx, cy)?;
-                    return Ok(format!("Clicked UIA element {target:?} at ({cx}, {cy})"));
-                }
-            }
-            // Fallback search from desktop root if focused window didn't contain it.
-            let _ = TreeScope::Descendants;
+        if out.len() >= MAX_ELEMENTS || visited >= MAX_VISITED || started.elapsed() > SCAN_BUDGET {
+            break;
         }
-    }
-
-    if let (Some(x), Some(y)) = (fallback_x, fallback_y) {
-        click_screen_point(x, y)?;
-        return Ok(format!("UIA element {name:?} not found; clicked fallback ({x}, {y})"));
-    }
-    bail!("UIA element {name:?} not found and no fallback coordinates provided");
-}
-
-fn click_screen_point(x: i32, y: i32) -> Result<()> {
-    // SAFETY: Standard Win32 SendInput with valid initialized structs.
-    unsafe {
-        let sw = GetSystemMetrics(SM_CXSCREEN).max(1);
-        let sh = GetSystemMetrics(SM_CYSCREEN).max(1);
-        let abs_x = (x.clamp(0, sw - 1) * 65535) / sw;
-        let abs_y = (y.clamp(0, sh - 1) * 65535) / sh;
-
-        let inputs = [
-            mouse_input(abs_x, abs_y, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE),
-            mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN),
-            mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP),
-        ];
-        let sent = SendInput(
-            inputs.len() as u32,
-            inputs.as_ptr(),
-            std::mem::size_of::<INPUT>() as i32,
-        );
-        if sent == 0 {
-            bail!("SendInput mouse click failed");
-        }
-    }
-    Ok(())
-}
-
-fn mouse_input(dx: i32, dy: i32, data: u32, flags: u32) -> INPUT {
-    INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx,
-                dy,
-                mouseData: data,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    }
-}
-
-fn is_focused_password_field() -> bool {
-    UIAutomation::new()
-        .ok()
-        .and_then(|a| a.get_focused_element().ok())
-        .and_then(|el| el.is_password().ok())
-        .unwrap_or(false)
-}
-
-fn type_text(text: &str, cancel: &AtomicBool) -> Result<String> {
-    if is_focused_password_field() {
-        bail!("refused to type into a password field");
-    }
-    let mut typed = 0usize;
-    for ch in text.chars() {
-        if cancel.load(Ordering::Relaxed) {
-            bail!("cancelled mid-typing after {typed} chars");
-        }
-        let mut units = [0u16; 2];
-        for unit in ch.encode_utf16(&mut units) {
-            let inputs = [
-                unicode_key_input(*unit, 0),
-                unicode_key_input(*unit, KEYEVENTF_KEYUP),
-            ];
-            // SAFETY: Valid INPUT array passed to SendInput.
-            unsafe {
-                SendInput(
-                    inputs.len() as u32,
-                    inputs.as_ptr(),
-                    std::mem::size_of::<INPUT>() as i32,
-                );
+        let mut child = walker.get_first_child(&el).ok();
+        while let Some(c) = child {
+            child = walker.get_next_sibling(&c).ok();
+            queue.push_back(c);
+            if queue.len() > MAX_VISITED {
+                break;
             }
         }
-        typed += 1;
-        thread::sleep(Duration::from_millis(8));
     }
-    Ok(format!("Typed {typed} chars"))
+    Ok(out)
 }
 
-fn unicode_key_input(scan: u16, flags: u32) -> INPUT {
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: 0,
-                wScan: scan,
-                dwFlags: KEYEVENTF_UNICODE | flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    }
-}
+// ---------------------------------------------------------------- input
 
-fn press_keys(keys: &[String]) -> Result<String> {
-    if keys.is_empty() {
-        bail!("press_keys requires at least one key");
-    }
-    let vks: Vec<u16> = keys
-        .iter()
-        .map(|k| parse_vk(k))
-        .collect::<Result<Vec<_>>>()?;
-
-    let mut inputs = Vec::with_capacity(vks.len() * 2);
-    for &vk in &vks {
-        inputs.push(vk_input(vk, 0));
-    }
-    for &vk in vks.iter().rev() {
-        inputs.push(vk_input(vk, KEYEVENTF_KEYUP));
-    }
-    // SAFETY: Valid INPUT slice passed to SendInput.
+fn send(inputs: &[INPUT]) -> Result<()> {
+    // SAFETY: pointer and length describe the same initialized slice.
     let sent = unsafe {
         SendInput(
             inputs.len() as u32,
@@ -489,19 +197,20 @@ fn press_keys(keys: &[String]) -> Result<String> {
             std::mem::size_of::<INPUT>() as i32,
         )
     };
-    if sent == 0 {
-        bail!("SendInput key press failed");
+    if sent as usize != inputs.len() {
+        bail!("Windows blocked the input (is the target app running as administrator?)");
     }
-    Ok(format!("Pressed {}", keys.join("+")))
+    Ok(())
 }
 
-fn vk_input(vk: u16, flags: u32) -> INPUT {
+fn mouse_event(data: i32, flags: u32) -> INPUT {
     INPUT {
-        r#type: INPUT_KEYBOARD,
+        r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: vk,
-                wScan: 0,
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: data as u32,
                 dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
@@ -510,13 +219,100 @@ fn vk_input(vk: u16, flags: u32) -> INPUT {
     }
 }
 
-fn parse_vk(key: &str) -> Result<u16> {
-    let k = key.trim().to_ascii_lowercase();
-    let vk = match k.as_str() {
+fn key_event(vk: u16, scan: u16, flags: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+pub fn cursor_position() -> (i32, i32) {
+    let mut p = POINT { x: 0, y: 0 };
+    // SAFETY: valid out pointer.
+    unsafe { GetCursorPos(&mut p) };
+    (p.x, p.y)
+}
+
+/// Moves the pointer along an eased path so the user can follow what is happening.
+pub fn glide_to(x: i32, y: i32, duration: Duration, cancel: &AtomicBool) -> Result<()> {
+    let (sx, sy) = cursor_position();
+    let steps = (duration.as_millis() / 10).max(1) as i32;
+    for i in 1..=steps {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
+        let t = f64::from(i) / f64::from(steps);
+        let eased = t * t * (3.0 - 2.0 * t);
+        let px = sx + (f64::from(x - sx) * eased).round() as i32;
+        let py = sy + (f64::from(y - sy) * eased).round() as i32;
+        // SAFETY: no preconditions.
+        unsafe { SetCursorPos(px, py) };
+        if steps > 1 {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Ok(())
+}
+
+fn click(button: Button, double: bool) -> Result<()> {
+    let (down, up) = match button {
+        Button::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        Button::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+    };
+    for _ in 0..if double { 2 } else { 1 } {
+        send(&[mouse_event(0, down), mouse_event(0, up)])?;
+        thread::sleep(Duration::from_millis(40));
+    }
+    Ok(())
+}
+
+fn focused_is_password() -> bool {
+    UIAutomation::new()
+        .and_then(|a| a.get_focused_element())
+        .and_then(|el| el.is_password())
+        .unwrap_or(false)
+}
+
+fn type_text(text: &str, cancel: &AtomicBool) -> Result<()> {
+    if focused_is_password() {
+        bail!("I never type into password fields; please enter it yourself");
+    }
+    for ch in text.chars().filter(|&c| c != '\r') {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("stopped");
+        }
+        match ch {
+            '\n' => press_keys(&["shift".into(), "enter".into()])?,
+            '\t' => press_keys(&["tab".into()])?,
+            _ => {
+                let mut units = [0u16; 2];
+                for &unit in ch.encode_utf16(&mut units).iter() {
+                    send(&[
+                        key_event(0, unit, KEYEVENTF_UNICODE),
+                        key_event(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
+                    ])?;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(4));
+    }
+    Ok(())
+}
+
+pub fn parse_key(key: &str) -> Result<u16> {
+    Ok(match key {
         "ctrl" | "control" => VK_CONTROL,
         "alt" => VK_MENU,
         "shift" => VK_SHIFT,
-        "win" | "super" => VK_LWIN,
+        "win" | "super" | "meta" => VK_LWIN,
         "enter" | "return" => VK_RETURN,
         "tab" => VK_TAB,
         "esc" | "escape" => VK_ESCAPE,
@@ -531,123 +327,261 @@ fn parse_vk(key: &str) -> Result<u16> {
         "end" => VK_END,
         "pageup" => VK_PRIOR,
         "pagedown" => VK_NEXT,
-        "f1" => VK_F1,
-        "f2" => VK_F2,
-        "f3" => VK_F3,
-        "f4" => VK_F4,
-        "f5" => VK_F5,
-        "f6" => VK_F6,
-        "f7" => VK_F7,
-        "f8" => VK_F8,
-        "f9" => VK_F9,
-        "f10" => VK_F10,
-        "f11" => VK_F11,
-        "f12" => VK_F12,
-        s if s.len() == 1 => {
-            let ch = s.as_bytes()[0];
-            if ch.is_ascii_alphanumeric() {
-                ch.to_ascii_uppercase() as u16
-            } else {
-                bail!("unsupported key {key:?}");
-            }
+        "+" | "plus" | "=" => VK_OEM_PLUS,
+        "-" | "minus" => VK_OEM_MINUS,
+        "," => VK_OEM_COMMA,
+        "." => VK_OEM_PERIOD,
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
+            u16::from(k.as_bytes()[0].to_ascii_uppercase())
         }
-        _ => bail!("unsupported key {key:?}"),
-    };
-    Ok(vk)
+        k => match k.strip_prefix('f').and_then(|n| n.parse::<u16>().ok()) {
+            Some(n @ 1..=12) => VK_F1 + n - 1,
+            _ => bail!("unsupported key {key:?}"),
+        },
+    })
 }
 
-fn scroll_wheel(delta: i32) -> Result<String> {
-    let input = mouse_input(0, 0, delta as u32, MOUSEEVENTF_WHEEL);
-    // SAFETY: Valid INPUT passed to SendInput.
-    let sent = unsafe { SendInput(1, &input, std::mem::size_of::<INPUT>() as i32) };
-    if sent == 0 {
-        bail!("SendInput scroll failed");
+fn press_keys(keys: &[String]) -> Result<()> {
+    let vks = keys
+        .iter()
+        .map(|k| parse_key(k))
+        .collect::<Result<Vec<_>>>()?;
+    let mut inputs: Vec<INPUT> = vks.iter().map(|&vk| key_event(vk, 0, 0)).collect();
+    inputs.extend(
+        vks.iter()
+            .rev()
+            .map(|&vk| key_event(vk, 0, KEYEVENTF_KEYUP)),
+    );
+    send(&inputs)
+}
+
+// ---------------------------------------------------------------- apps
+
+fn start_menu_dirs() -> Vec<PathBuf> {
+    ["ProgramData", "APPDATA"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(|base| PathBuf::from(base).join(r"Microsoft\Windows\Start Menu\Programs"))
+        .collect()
+}
+
+/// Exact shortcut name first, then the shortest name containing the query.
+pub fn find_shortcut(dirs: &[PathBuf], query: &str) -> Option<PathBuf> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return None;
     }
-    Ok(format!("Scrolled {delta}"))
+    let mut stack: Vec<PathBuf> = dirs.to_vec();
+    let mut best: Option<(usize, PathBuf)> = None;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for path in entries.flatten().map(|e| e.path()) {
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let is_lnk = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+            let Some(stem) = path.file_stem().map(|s| s.to_string_lossy().to_lowercase()) else {
+                continue;
+            };
+            if !is_lnk || stem.contains("uninstall") {
+                continue;
+            }
+            if stem == needle {
+                return Some(path);
+            }
+            if stem.contains(&needle) && best.as_ref().is_none_or(|(len, _)| stem.len() < *len) {
+                best = Some((stem.len(), path));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Built-in programs that may be started by name. Anything else must have a Start Menu entry,
+/// so a model cannot run arbitrary executables or commands.
+fn builtin(app: &str) -> Option<&'static str> {
+    Some(match app {
+        "notepad" => "notepad.exe",
+        "calculator" | "calc" => "calc.exe",
+        "paint" => "mspaint.exe",
+        "explorer" | "file explorer" | "files" => "explorer.exe",
+        "task manager" => "taskmgr.exe",
+        "cmd" | "command prompt" => "cmd.exe",
+        "powershell" => "powershell.exe",
+        "settings" => "ms-settings:",
+        _ => return None,
+    })
+}
+
+fn alias(app: &str) -> &str {
+    match app {
+        "vscode" | "vs code" | "code" => "visual studio code",
+        "chrome" => "google chrome",
+        "edge" => "microsoft edge",
+        "brave browser" => "brave",
+        other => other,
+    }
+}
+
+fn launch_via_shell(target: &std::ffi::OsStr) -> Result<()> {
+    Command::new("explorer.exe")
+        .arg(target)
+        .spawn()
+        .context("could not launch")?;
+    Ok(())
+}
+
+/// Explorer mangles links containing `&` or `=`, so use the protocol handler directly.
+fn open_in_browser(url: &str) -> Result<()> {
+    Command::new("rundll32.exe")
+        .args(["url.dll,FileProtocolHandler", url])
+        .spawn()
+        .context("could not open the browser")?;
+    Ok(())
+}
+
+fn open_app(app: &str) -> Result<String> {
+    let name = app.trim().to_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    if let Some(exe) = builtin(name) {
+        if exe.ends_with(':') {
+            launch_via_shell(exe.as_ref())?;
+        } else {
+            Command::new(exe)
+                .spawn()
+                .with_context(|| format!("could not start {exe}"))?;
+        }
+    } else if name == "browser" {
+        open_in_browser("https://www.google.com")?;
+    } else {
+        let lnk = find_shortcut(&start_menu_dirs(), alias(name))
+            .with_context(|| format!("{app:?} is not in the Start Menu"))?;
+        launch_via_shell(Path::new(&lnk).as_os_str())?;
+    }
+    thread::sleep(Duration::from_millis(1500));
+    Ok(format!("opened {app}"))
+}
+
+// ---------------------------------------------------------------- execution
+
+/// Performs one resolved action. `Point` is drawn by the UI and needs nothing here.
+pub fn execute(action: &Action, glide: Duration, cancel: &AtomicBool) -> Result<String> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("stopped");
+    }
+    let outcome = match action {
+        Action::Click {
+            x,
+            y,
+            button,
+            double,
+        } => {
+            glide_to(*x, *y, glide, cancel)?;
+            click(*button, *double)?;
+            thread::sleep(Duration::from_millis(500));
+            "clicked".into()
+        }
+        Action::Type { text, at, submit } => {
+            if let Some((x, y)) = at {
+                glide_to(*x, *y, glide, cancel)?;
+                click(Button::Left, false)?;
+                thread::sleep(Duration::from_millis(150));
+            }
+            type_text(text, cancel)?;
+            if *submit {
+                press_keys(&["enter".into()])?;
+                thread::sleep(Duration::from_millis(800));
+            }
+            format!("typed {} characters", text.chars().count())
+        }
+        Action::Keys { keys } => {
+            press_keys(keys)?;
+            thread::sleep(Duration::from_millis(400));
+            "pressed".into()
+        }
+        Action::Scroll { at, notches } => {
+            let (x, y) = at.unwrap_or_else(screen_center);
+            glide_to(x, y, glide, cancel)?;
+            send(&[mouse_event(notches * WHEEL_DELTA as i32, MOUSEEVENTF_WHEEL)])?;
+            thread::sleep(Duration::from_millis(400));
+            "scrolled".into()
+        }
+        Action::OpenApp { app } => open_app(app)?,
+        Action::OpenUrl { url } => {
+            open_in_browser(url)?;
+            thread::sleep(Duration::from_millis(2000));
+            "opened in the browser".into()
+        }
+        Action::FocusWindow { title } => focus_window(title)?,
+        Action::Wait { ms } => {
+            thread::sleep(Duration::from_millis(*ms));
+            "waited".into()
+        }
+        Action::Point { .. } => "highlighted".into(),
+    };
+    Ok(outcome)
+}
+
+/// Center of the window currently in front (falls back to the primary screen).
+fn screen_center() -> (i32, i32) {
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: valid out pointer; a null window simply fails.
+    unsafe {
+        if GetWindowRect(GetForegroundWindow(), &mut r) != 0 {
+            return ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        }
+        (
+            GetSystemMetrics(SM_CXSCREEN) / 2,
+            GetSystemMetrics(SM_CYSCREEN) / 2,
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
 
     #[test]
-    fn parses_valid_single_and_array_tool_calls() {
-        let one = parse_tool_plan(r#"{"tool":"open_app","app":"notepad"}"#).unwrap();
-        assert_eq!(
-            one,
-            vec![ToolCall::OpenApp {
-                app: "notepad".to_string()
-            }]
-        );
-
-        let arr = parse_tool_plan(
-            r#"[{"tool":"open_app","app":"notepad"},{"tool":"type_text","text":"hello"}]"#,
-        )
-        .unwrap();
-        assert_eq!(arr.len(), 2);
+    fn parses_keys() {
+        assert_eq!(parse_key("a").unwrap(), 0x41);
+        assert_eq!(parse_key("f5").unwrap(), VK_F5);
+        assert!(parse_key("f13").is_err());
+        assert!(parse_key("launch").is_err());
     }
 
     #[test]
-    fn rejects_non_json_and_unknown_fields() {
-        assert!(parse_tool_plan("Sure! I will open Notepad for you.").is_err());
-        assert!(parse_tool_plan(r#"{"tool":"delete_everything"}"#).is_err());
-        assert!(parse_tool_plan(r#"{"tool":"open_app","app":"notepad","extra":1}"#).is_err());
-        assert!(parse_tool_plan("[]").is_err());
-    }
-
-    #[test]
-    fn flags_risky_actions_and_honors_dry_run_and_cancel() {
-        let shell = ToolCall::OpenApp {
-            app: "powershell".to_string(),
-        };
-        assert!(risky_reason(&shell).is_some());
-        assert!(risky_reason(&ToolCall::OpenApp {
-            app: "notepad".to_string()
-        })
-        .is_none());
-
-        let logged = RefCell::new(Vec::new());
-        let cancel = AtomicBool::new(false);
-        let opts = ExecOptions {
-            dry_run: true,
-            cancel: &cancel,
-            confirm: &|_, _| true,
-            log: &|a, d| logged.borrow_mut().push((a.to_string(), d.to_string())),
-        };
-        let msg = execute_tool_call(
-            &ToolCall::TypeText {
-                text: "hello".to_string(),
-            },
-            &opts,
-        )
-        .unwrap();
-        assert!(msg.starts_with("[dry-run]"));
-        assert_eq!(logged.borrow().len(), 1);
-
-        cancel.store(true, Ordering::Relaxed);
-        assert!(execute_tool_call(
-            &ToolCall::TypeText {
-                text: "hello".to_string()
-            },
-            &opts
-        )
-        .is_err());
-    }
-
-    #[test]
-    fn finds_start_menu_shortcuts_and_skips_uninstallers() {
-        let root = std::env::temp_dir().join("fulldive_shortcut_test");
-        let _ = std::fs::remove_dir_all(&root);
+    fn prefers_exact_then_shortest_shortcut_and_skips_uninstallers() {
+        let root = std::env::temp_dir().join(format!("fd_lnk_{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("Uninstall Brave.lnk"), b"").unwrap();
-        std::fs::write(root.join("Brave.lnk"), b"").unwrap();
-
-        let hit = find_start_menu_shortcut(std::slice::from_ref(&root), "brave").unwrap();
-        assert_eq!(hit.file_name().unwrap(), "Brave.lnk");
-        assert_eq!(resolve_app_alias("vscode"), "Visual Studio Code");
-        assert_eq!(resolve_app_alias("browser"), "Brave");
-
+        for f in [
+            "Uninstall Brave.lnk",
+            "Brave Browser Beta.lnk",
+            "Brave.lnk",
+            "Code Writer.lnk",
+        ] {
+            std::fs::write(root.join(f), b"").unwrap();
+        }
+        let dirs = [root.clone()];
+        assert_eq!(
+            find_shortcut(&dirs, "brave").unwrap().file_name().unwrap(),
+            "Brave.lnk"
+        );
+        assert_eq!(
+            find_shortcut(&dirs, "code").unwrap().file_name().unwrap(),
+            "Code Writer.lnk"
+        );
+        assert!(find_shortcut(&dirs, "uninstall").is_none());
+        assert!(find_shortcut(&dirs, "format c:").is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

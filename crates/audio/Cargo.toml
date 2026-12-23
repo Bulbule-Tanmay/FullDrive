@@ -10,4 +10,7 @@ cpal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
-whisper-rs.workspace = true
+whisper-rs = { workspace = true, optional = true }
+
+[features]
+whisper = ["dep:whisper-rs"]

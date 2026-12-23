@@ -12,7 +12,13 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState};
+#[cfg(feature = "whisper")]
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+};
+
+mod vad;
+pub use vad::Segmenter;
 
 pub const WHISPER_SAMPLE_RATE: u32 = 16_000;
 
@@ -38,7 +44,9 @@ impl MicRecorder {
         let channels = supported.channels() as usize;
         let config: StreamConfig = supported.into();
 
-        let samples = Arc::new(Mutex::new(Vec::<f32>::with_capacity(sample_rate as usize * 5)));
+        let samples = Arc::new(Mutex::new(Vec::<f32>::with_capacity(
+            sample_rate as usize * 5,
+        )));
         let buf = Arc::clone(&samples);
         let err_fn = |err| tracing::error!(?err, "microphone stream error");
 
@@ -73,6 +81,16 @@ impl MicRecorder {
             sample_rate,
             started: Instant::now(),
         })
+    }
+
+    /// Takes the audio captured since the last call, as 16 kHz mono.
+    pub fn drain(&self) -> Vec<f32> {
+        let raw = self
+            .samples
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        resample_linear(&raw, self.sample_rate, WHISPER_SAMPLE_RATE)
     }
 
     /// Stops recording and returns 16 kHz mono samples plus recording duration.
@@ -127,23 +145,25 @@ pub fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> 
 }
 
 /// Local Whisper speech-to-text engine backed by `whisper-rs` (CPU).
+#[cfg(feature = "whisper")]
 pub struct WhisperStt {
     _ctx: WhisperContext,
     state: WhisperState,
 }
 
+#[cfg(feature = "whisper")]
 impl WhisperStt {
     pub fn load(model_path: &str) -> Result<Self> {
         if !Path::new(model_path).exists() {
-            bail!(
-                "Whisper model not found at {model_path} (run scripts/download.ps1)"
-            );
+            bail!("Whisper model not found at {model_path} (run scripts/download.ps1)");
         }
         let mut params = WhisperContextParameters::default();
         params.use_gpu(false);
         let ctx = WhisperContext::new_with_params(model_path, params)
             .with_context(|| format!("failed to load Whisper model {model_path}"))?;
-        let state = ctx.create_state().context("failed to create Whisper state")?;
+        let state = ctx
+            .create_state()
+            .context("failed to create Whisper state")?;
         Ok(Self { _ctx: ctx, state })
     }
 
@@ -267,9 +287,9 @@ impl HexStt {
             return Ok(String::new());
         }
         self.counter += 1;
-        let wav_path = self
-            .temp_dir
-            .join(format!("stt_{}_{}.wav", std::process::id(), self.counter));
+        let wav_path =
+            self.temp_dir
+                .join(format!("stt_{}_{}.wav", std::process::id(), self.counter));
         let wav_bytes = encode_wav_pcm_i16(samples_16k, WHISPER_SAMPLE_RATE);
         fs::write(&wav_path, &wav_bytes)
             .with_context(|| format!("failed writing temp WAV {}", wav_path.display()))?;
@@ -281,9 +301,8 @@ impl HexStt {
             .output();
         let _ = fs::remove_file(&wav_path);
 
-        let output = output.with_context(|| {
-            format!("failed running {} transcribe", self.executable.display())
-        })?;
+        let output = output
+            .with_context(|| format!("failed running {} transcribe", self.executable.display()))?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         parse_hex_output(&stdout, output.status.code())
     }
@@ -292,6 +311,7 @@ impl HexStt {
 /// Selectable STT backend (Hex Parakeet CLI or local Whisper fallback).
 pub enum SttEngine {
     Hex(HexStt),
+    #[cfg(feature = "whisper")]
     Whisper(WhisperStt),
 }
 
@@ -299,6 +319,7 @@ impl SttEngine {
     pub fn transcribe(&mut self, samples_16k: &[f32]) -> Result<String> {
         match self {
             Self::Hex(h) => h.transcribe(samples_16k),
+            #[cfg(feature = "whisper")]
             Self::Whisper(w) => w.transcribe(samples_16k),
         }
     }
@@ -322,14 +343,10 @@ struct PiperRequest<'a> {
 impl PiperTts {
     pub fn start(executable: &str, model_path: &str, temp_dir: impl AsRef<Path>) -> Result<Self> {
         if !Path::new(executable).exists() {
-            bail!(
-                "Piper executable not found at {executable} (run scripts/download.ps1)"
-            );
+            bail!("Piper executable not found at {executable} (run scripts/download.ps1)");
         }
         if !Path::new(model_path).exists() {
-            bail!(
-                "Piper voice model not found at {model_path} (run scripts/download.ps1)"
-            );
+            bail!("Piper voice model not found at {model_path} (run scripts/download.ps1)");
         }
         let temp_dir = temp_dir.as_ref().to_path_buf();
         fs::create_dir_all(&temp_dir)
